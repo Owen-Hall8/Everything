@@ -358,3 +358,85 @@ def login_user(user: UserLogin):
 @app.get("/me")
 def get_me(current_user: dict = Depends(get_current_user)):
     return current_user
+
+
+
+# Retrieve a public user profile and their rating history
+@app.get("/users/{username}")
+def get_user_profile(username: str):
+
+    with engine.connect() as connection:
+
+        # Find the user
+        user_result = connection.execute(
+            text("""
+                SELECT id, username, created_at
+                FROM users
+                WHERE LOWER(username) = LOWER(:username)
+            """),
+            {"username": username.strip()}
+        )
+
+        user = user_result.mappings().first()
+
+        if user is None:
+            raise HTTPException(
+                status_code=404,
+                detail="User not found."
+            )
+
+        # Retrieve all ratings made by this user
+        ratings_result = connection.execute(
+            text("""
+                SELECT
+                    ratings.id,
+                    items.title AS item_title,
+                    categories.name AS category,
+                    ratings.score,
+                    ratings.review,
+                    ratings.created_at
+                FROM ratings
+                JOIN items ON ratings.item_id = items.id
+                JOIN categories ON items.category_id = categories.id
+                WHERE ratings.user_id = :user_id
+                ORDER BY ratings.created_at DESC
+            """),
+            {"user_id": user["id"]}
+        )
+
+        ratings = [
+            dict(row)
+            for row in ratings_result.mappings().all()
+        ]
+
+    # Calculate profile statistics
+    category_counts = {}
+
+    for rating in ratings:
+        category = rating["category"]
+        category_counts[category] = category_counts.get(category, 0) + 1
+
+        # Convert database Decimal values to regular floats
+        rating["score"] = float(rating["score"])
+
+    total_ratings = len(ratings)
+
+    average_score = (
+        round(sum(rating["score"] for rating in ratings) / total_ratings, 1)
+        if total_ratings > 0
+        else None
+    )
+
+    return {
+        "user": {
+            "id": user["id"],
+            "username": user["username"],
+            "created_at": user["created_at"]
+        },
+        "stats": {
+            "total_ratings": total_ratings,
+            "average_score": average_score,
+            "category_counts": category_counts
+        },
+        "ratings": ratings
+    }
