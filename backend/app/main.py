@@ -98,9 +98,59 @@ def get_ratings(limit: int = Query(default=50, ge=1, le=200)):
 
 
 # Add a new rating to the database
+# Identify the currently authenticated user
+def get_current_user(
+    credentials: HTTPAuthorizationCredentials = Depends(security)
+):
+    token = credentials.credentials
 
+    try:
+        payload = jwt.decode(
+            token,
+            JWT_SECRET_KEY,
+            algorithms=[JWT_ALGORITHM]
+        )
+
+        user_id = payload.get("sub")
+
+        if user_id is None:
+            raise HTTPException(
+                status_code=401,
+                detail="Invalid authentication token."
+            )
+
+    except jwt.InvalidTokenError:
+        raise HTTPException(
+            status_code=401,
+            detail="Invalid or expired authentication token."
+        )
+
+    with engine.connect() as connection:
+        result = connection.execute(
+            text("""
+                SELECT id, username, email, created_at
+                FROM users
+                WHERE id = :user_id
+            """),
+            {"user_id": int(user_id)}
+        )
+
+        current_user = result.mappings().first()
+
+    if current_user is None:
+        raise HTTPException(
+            status_code=401,
+            detail="User account not found."
+        )
+
+    return dict(current_user)
+
+# Add a new rating to the database
 @app.post("/ratings")
-def create_rating(rating: RatingCreate):
+def create_rating(
+    rating: RatingCreate,
+    current_user: dict = Depends(get_current_user)
+):
     try:
         with engine.begin() as connection:
 
@@ -147,14 +197,15 @@ def create_rating(rating: RatingCreate):
                 )
                 item_id = item_result.scalar_one()
 
-            # Save the rating for our temporary test user
+            # Save the rating under the authenticated user
             result = connection.execute(
                 text("""
                     INSERT INTO ratings (user_id, item_id, score, review)
-                    VALUES (1, :item_id, :score, :review)
+                    VALUES (:user_id, :item_id, :score, :review)
                     RETURNING id, user_id, item_id, score, review, created_at
                 """),
                 {
+                    "user_id": current_user["id"],
                     "item_id": item_id,
                     "score": rating.score,
                     "review": rating.review
@@ -166,8 +217,9 @@ def create_rating(rating: RatingCreate):
     except IntegrityError:
         raise HTTPException(
             status_code=400,
-            detail="This user has already rated this item, or the submitted data is invalid."
+            detail="You have already rated this item, or the submitted data is invalid."
         )
+
 
 # Register a new user
 @app.post("/register", status_code=201)
@@ -301,52 +353,6 @@ def login_user(user: UserLogin):
         }
     }
 
-# Identify the currently authenticated user
-def get_current_user(
-    credentials: HTTPAuthorizationCredentials = Depends(security)
-):
-    token = credentials.credentials
-
-    try:
-        payload = jwt.decode(
-            token,
-            JWT_SECRET_KEY,
-            algorithms=[JWT_ALGORITHM]
-        )
-
-        user_id = payload.get("sub")
-
-        if user_id is None:
-            raise HTTPException(
-                status_code=401,
-                detail="Invalid authentication token."
-            )
-
-    except jwt.InvalidTokenError:
-        raise HTTPException(
-            status_code=401,
-            detail="Invalid or expired authentication token."
-        )
-
-    with engine.connect() as connection:
-        result = connection.execute(
-            text("""
-                SELECT id, username, email, created_at
-                FROM users
-                WHERE id = :user_id
-            """),
-            {"user_id": int(user_id)}
-        )
-
-        current_user = result.mappings().first()
-
-    if current_user is None:
-        raise HTTPException(
-            status_code=401,
-            detail="User account not found."
-        )
-
-    return dict(current_user)
 
 # Retrieve the currently logged-in user's information
 @app.get("/me")
