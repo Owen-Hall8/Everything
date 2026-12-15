@@ -50,6 +50,10 @@ class RatingCreate(BaseModel):
     score: float = Field(ge=0, le=10)
     review: str | None = None
 
+class RatingUpdate(BaseModel):
+    score: float = Field(ge=0, le=10)
+    review: str | None = None
+
 class UserCreate(BaseModel):
     username: str = Field(min_length=3, max_length=50)
     email: EmailStr
@@ -219,6 +223,76 @@ def create_rating(
             status_code=400,
             detail="You have already rated this item, or the submitted data is invalid."
         )
+
+
+# Edit an existing rating (only its owner can edit it)
+@app.put("/ratings/{rating_id}")
+def update_rating(
+    rating_id: int,
+    rating: RatingUpdate,
+    current_user: dict = Depends(get_current_user)
+):
+    with engine.begin() as connection:
+        result = connection.execute(
+            text("""
+                UPDATE ratings
+                SET score = :score,
+                    review = :review
+                WHERE id = :rating_id
+                  AND user_id = :user_id
+                RETURNING id, user_id, item_id, score, review, created_at
+            """),
+            {
+                "rating_id": rating_id,
+                "user_id": current_user["id"],
+                "score": rating.score,
+                "review": rating.review
+            }
+        )
+
+        updated_rating = result.mappings().first()
+
+        if updated_rating is None:
+            raise HTTPException(
+                status_code=404,
+                detail="Rating not found."
+            )
+
+        return dict(updated_rating)
+
+
+# Delete an existing rating (only its owner can delete it)
+@app.delete("/ratings/{rating_id}")
+def delete_rating(
+    rating_id: int,
+    current_user: dict = Depends(get_current_user)
+):
+    with engine.begin() as connection:
+        result = connection.execute(
+            text("""
+                DELETE FROM ratings
+                WHERE id = :rating_id
+                  AND user_id = :user_id
+                RETURNING id
+            """),
+            {
+                "rating_id": rating_id,
+                "user_id": current_user["id"]
+            }
+        )
+
+        deleted_rating = result.mappings().first()
+
+        if deleted_rating is None:
+            raise HTTPException(
+                status_code=404,
+                detail="Rating not found."
+            )
+
+        return {
+            "message": "Rating deleted successfully.",
+            "rating_id": deleted_rating["id"]
+        }
 
 
 # Register a new user
