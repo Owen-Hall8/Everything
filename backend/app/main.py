@@ -16,7 +16,7 @@ from app.database import engine
 # JWT authentication configuration
 JWT_SECRET_KEY = os.getenv("JWT_SECRET_KEY")
 JWT_ALGORITHM = "HS256"
-ACCESS_TOKEN_EXPIRE_MINUTES = 30
+ACCESS_TOKEN_EXPIRE_MINUTES = 3000
 
 if not JWT_SECRET_KEY:
     raise RuntimeError("JWT_SECRET_KEY is missing from the .env file")
@@ -513,4 +513,155 @@ def get_user_profile(username: str):
             "category_counts": category_counts
         },
         "ratings": ratings
+    }
+
+@app.get("/items/search")
+def search_items(q: str, category: str = "", limit: int = 20):
+    """
+    Search the shared item catalog.
+    Example: /items/search?q=interstellar
+    """
+
+    search_term = q.strip()
+
+    if len(search_term) < 2:
+        raise HTTPException(
+            status_code=400,
+            detail="Search must contain at least 2 characters."
+        )
+
+    limit = max(1, min(limit, 50))
+
+    with engine.connect() as connection:
+        result = connection.execute(
+            text("""
+                SELECT
+                    i.id,
+                    i.title,
+                    c.name AS category,
+                    ROUND(AVG(r.score), 1) AS average_score,
+                    COUNT(r.id) AS rating_count
+                FROM items i
+                JOIN categories c
+                    ON c.id = i.category_id
+                LEFT JOIN ratings r
+                    ON r.item_id = i.id
+                WHERE
+                    i.title ILIKE :search_pattern
+                    AND (
+                        :category = ''
+                        OR LOWER(c.name) = LOWER(:category)
+                    )
+                GROUP BY i.id, i.title, c.name
+                ORDER BY
+                    COUNT(r.id) DESC,
+                    i.title ASC
+                LIMIT :limit
+            """),
+            {
+                "search_pattern": f"%{search_term}%",
+                "category": category.strip(),
+                "limit": limit
+            }
+        )
+
+        items = result.mappings().all()
+
+    return [
+        {
+            "id": item["id"],
+            "title": item["title"],
+            "category": item["category"],
+            "average_score": (
+                float(item["average_score"])
+                if item["average_score"] is not None
+                else None
+            ),
+            "rating_count": item["rating_count"]
+        }
+        for item in items
+    ]
+
+@app.get("/items/{item_id}")
+def get_item(item_id: int):
+    """
+    Retrieve an item's details and all its ratings.
+    Example: /items/1
+    """
+
+    with engine.connect() as connection:
+        item_result = connection.execute(
+            text("""
+                SELECT
+                    i.id,
+                    i.title,
+                    i.description,
+                    c.name AS category,
+                    ROUND(AVG(r.score), 1) AS average_score,
+                    COUNT(r.id) AS rating_count
+                FROM items i
+                JOIN categories c
+                    ON c.id = i.category_id
+                LEFT JOIN ratings r
+                    ON r.item_id = i.id
+                WHERE i.id = :item_id
+                GROUP BY
+                    i.id,
+                    i.title,
+                    i.description,
+                    c.name
+            """),
+            {"item_id": item_id}
+        )
+
+        item = item_result.mappings().first()
+
+        if item is None:
+            raise HTTPException(
+                status_code=404,
+                detail="Item not found."
+            )
+
+        ratings_result = connection.execute(
+            text("""
+                SELECT
+                    r.id,
+                    r.score,
+                    r.review,
+                    r.created_at,
+                    u.username
+                FROM ratings r
+                JOIN users u
+                    ON u.id = r.user_id
+                WHERE r.item_id = :item_id
+                ORDER BY r.created_at DESC
+            """),
+            {"item_id": item_id}
+        )
+
+        ratings = ratings_result.mappings().all()
+
+    return {
+        "item": {
+            "id": item["id"],
+            "title": item["title"],
+            "description": item["description"],
+            "category": item["category"],
+            "average_score": (
+                float(item["average_score"])
+                if item["average_score"] is not None
+                else None
+            ),
+            "rating_count": item["rating_count"]
+        },
+        "ratings": [
+            {
+                "id": rating["id"],
+                "username": rating["username"],
+                "score": float(rating["score"]),
+                "review": rating["review"],
+                "created_at": rating["created_at"]
+            }
+            for rating in ratings
+        ]
     }
