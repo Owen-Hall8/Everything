@@ -151,14 +151,24 @@ def get_current_user(
 
 # Add a new rating to the database
 @app.post("/ratings")
+
+@app.post("/ratings")
 def create_rating(
     rating: RatingCreate,
     current_user: dict = Depends(get_current_user)
 ):
+    item_title = rating.item.strip()
+    category_name = rating.category.strip()
+
+    if not item_title or not category_name:
+        raise HTTPException(
+            status_code=400,
+            detail="Item and category cannot be empty."
+        )
+
     try:
         with engine.begin() as connection:
-
-            # Find or create the category
+            # Find or create the category.
             category_result = connection.execute(
                 text("""
                     INSERT INTO categories (name)
@@ -167,41 +177,72 @@ def create_rating(
                     DO UPDATE SET name = EXCLUDED.name
                     RETURNING id
                 """),
-                {"name": rating.category}
+                {"name": category_name}
             )
 
             category_id = category_result.scalar_one()
 
-            # Find or create the item
+            # Find an existing item, ignoring capitalization and
+            # leading/trailing whitespace.
             item_result = connection.execute(
                 text("""
-                    SELECT id FROM items
-                    WHERE title = :title AND category_id = :category_id
+                    SELECT id
+                    FROM items
+                    WHERE category_id = :category_id
+                      AND LOWER(TRIM(title)) = LOWER(TRIM(:title))
                     LIMIT 1
                 """),
                 {
-                    "title": rating.item.strip(),
-                    "category_id": category_id
+                    "category_id": category_id,
+                    "title": item_title
                 }
             )
 
             item_id = item_result.scalar_one_or_none()
 
+            # Create the item if it doesn't already exist.
             if item_id is None:
                 item_result = connection.execute(
                     text("""
                         INSERT INTO items (title, category_id)
                         VALUES (:title, :category_id)
+                        ON CONFLICT DO NOTHING
                         RETURNING id
                     """),
                     {
-                        "title": rating.item.strip(),
+                        "title": item_title,
                         "category_id": category_id
                     }
                 )
-                item_id = item_result.scalar_one()
 
-            # Save the rating under the authenticated user
+                item_id = item_result.scalar_one_or_none()
+
+                # Another request may have created the same item
+                # simultaneously. Retrieve that existing item.
+                if item_id is None:
+                    item_result = connection.execute(
+                        text("""
+                            SELECT id
+                            FROM items
+                            WHERE category_id = :category_id
+                              AND LOWER(TRIM(title)) = LOWER(TRIM(:title))
+                            LIMIT 1
+                        """),
+                        {
+                            "category_id": category_id,
+                            "title": item_title
+                        }
+                    )
+
+                    item_id = item_result.scalar_one_or_none()
+
+            if item_id is None:
+                raise HTTPException(
+                    status_code=500,
+                    detail="Unable to find or create the catalog item."
+                )
+
+            # Save the rating under the authenticated user.
             result = connection.execute(
                 text("""
                     INSERT INTO ratings (user_id, item_id, score, review)
@@ -223,6 +264,7 @@ def create_rating(
             status_code=400,
             detail="You have already rated this item, or the submitted data is invalid."
         )
+
 
 
 # Edit an existing rating (only its owner can edit it)
@@ -434,14 +476,12 @@ def get_me(current_user: dict = Depends(get_current_user)):
     return current_user
 
 
-
-# Retrieve a public user profile and their rating history
 @app.get("/users/{username}")
 def get_user_profile(username: str):
 
     with engine.connect() as connection:
 
-        # Find the user
+        # Find the user.
         user_result = connection.execute(
             text("""
                 SELECT id, username, created_at
@@ -459,7 +499,7 @@ def get_user_profile(username: str):
                 detail="User not found."
             )
 
-        # Retrieve all ratings made by this user
+        # Retrieve all ratings made by this user.
         ratings_result = connection.execute(
             text("""
                 SELECT
@@ -483,14 +523,33 @@ def get_user_profile(username: str):
             for row in ratings_result.mappings().all()
         ]
 
-    # Calculate profile statistics
+        # Count followers and following.
+        follower_count = connection.execute(
+            text("""
+                SELECT COUNT(*)
+                FROM follows
+                WHERE followed_id = :user_id
+            """),
+            {"user_id": user["id"]}
+        ).scalar_one()
+
+        following_count = connection.execute(
+            text("""
+                SELECT COUNT(*)
+                FROM follows
+                WHERE follower_id = :user_id
+            """),
+            {"user_id": user["id"]}
+        ).scalar_one()
+
+    # Calculate profile statistics.
     category_counts = {}
 
     for rating in ratings:
         category = rating["category"]
         category_counts[category] = category_counts.get(category, 0) + 1
 
-        # Convert database Decimal values to regular floats
+        # Convert database Decimal values to regular floats.
         rating["score"] = float(rating["score"])
 
     total_ratings = len(ratings)
@@ -510,10 +569,13 @@ def get_user_profile(username: str):
         "stats": {
             "total_ratings": total_ratings,
             "average_score": average_score,
-            "category_counts": category_counts
+            "category_counts": category_counts,
+            "follower_count": follower_count,
+            "following_count": following_count
         },
         "ratings": ratings
     }
+
 
 @app.get("/items/search")
 def search_items(q: str, category: str = "", limit: int = 20):
@@ -581,6 +643,53 @@ def search_items(q: str, category: str = "", limit: int = 20):
         }
         for item in items
     ]
+
+
+@app.get("/items/popular")
+def get_popular_items(limit: int = 12):
+    """
+    Return the most-rated items in the catalog.
+    """
+
+    limit = max(1, min(limit, 50))
+
+    with engine.connect() as connection:
+        result = connection.execute(
+            text("""
+                SELECT
+                    i.id,
+                    i.title,
+                    c.name AS category,
+                    ROUND(AVG(r.score), 1) AS average_score,
+                    COUNT(r.id) AS rating_count
+                FROM items i
+                JOIN categories c
+                    ON c.id = i.category_id
+                JOIN ratings r
+                    ON r.item_id = i.id
+                GROUP BY i.id, i.title, c.name
+                ORDER BY
+                    COUNT(r.id) DESC,
+                    AVG(r.score) DESC,
+                    i.title ASC
+                LIMIT :limit
+            """),
+            {"limit": limit}
+        )
+
+        items = result.mappings().all()
+
+    return [
+        {
+            "id": item["id"],
+            "title": item["title"],
+            "category": item["category"],
+            "average_score": float(item["average_score"]),
+            "rating_count": item["rating_count"]
+        }
+        for item in items
+    ]
+
 
 @app.get("/items/{item_id}")
 def get_item(item_id: int):
@@ -665,3 +774,270 @@ def get_item(item_id: int):
             for rating in ratings
         ]
     }
+
+
+@app.post("/users/{username}/follow")
+def follow_user(
+    username: str,
+    current_user: dict = Depends(get_current_user)
+):
+    """Follow another user."""
+
+    with engine.begin() as connection:
+        target = connection.execute(
+            text("""
+                SELECT id, username
+                FROM users
+                WHERE LOWER(username) = LOWER(:username)
+            """),
+            {"username": username}
+        ).mappings().first()
+
+        if target is None:
+            raise HTTPException(
+                status_code=404,
+                detail="User not found."
+            )
+
+        if target["id"] == current_user["id"]:
+            raise HTTPException(
+                status_code=400,
+                detail="You cannot follow yourself."
+            )
+
+        connection.execute(
+            text("""
+                INSERT INTO follows (follower_id, followed_id)
+                VALUES (:follower_id, :followed_id)
+                ON CONFLICT (follower_id, followed_id) DO NOTHING
+            """),
+            {
+                "follower_id": current_user["id"],
+                "followed_id": target["id"]
+            }
+        )
+
+    return {
+        "message": f"You are now following {target['username']}.",
+        "following": True
+    }
+
+
+@app.delete("/users/{username}/follow")
+def unfollow_user(
+    username: str,
+    current_user: dict = Depends(get_current_user)
+):
+    """Unfollow another user."""
+
+    with engine.begin() as connection:
+        target = connection.execute(
+            text("""
+                SELECT id
+                FROM users
+                WHERE LOWER(username) = LOWER(:username)
+            """),
+            {"username": username}
+        ).mappings().first()
+
+        if target is None:
+            raise HTTPException(
+                status_code=404,
+                detail="User not found."
+            )
+
+        connection.execute(
+            text("""
+                DELETE FROM follows
+                WHERE follower_id = :follower_id
+                AND followed_id = :followed_id
+            """),
+            {
+                "follower_id": current_user["id"],
+                "followed_id": target["id"]
+            }
+        )
+
+    return {"message": "Successfully unfollowed user.", "following": False}
+
+
+@app.get("/users/{username}/follow-status")
+def get_follow_status(
+    username: str,
+    current_user: dict = Depends(get_current_user)
+):
+    """Check whether the current user follows another user."""
+
+    with engine.connect() as connection:
+        target = connection.execute(
+            text("""
+                SELECT id
+                FROM users
+                WHERE LOWER(username) = LOWER(:username)
+            """),
+            {"username": username}
+        ).mappings().first()
+
+        if target is None:
+            raise HTTPException(
+                status_code=404,
+                detail="User not found."
+            )
+
+        following = False
+
+        if target["id"] != current_user["id"]:
+            following = connection.execute(
+                text("""
+                    SELECT EXISTS (
+                        SELECT 1
+                        FROM follows
+                        WHERE follower_id = :follower_id
+                        AND followed_id = :followed_id
+                    )
+                """),
+                {
+                    "follower_id": current_user["id"],
+                    "followed_id": target["id"]
+                }
+            ).scalar()
+
+    return {
+        "following": bool(following),
+        "is_self": target["id"] == current_user["id"]
+    }
+
+
+@app.get("/users/{username}/followers")
+def get_user_followers(username: str):
+    with engine.connect() as connection:
+        user_result = connection.execute(
+            text("""
+                SELECT id
+                FROM users
+                WHERE LOWER(username) = LOWER(:username)
+            """),
+            {"username": username.strip()}
+        )
+
+        profile_user = user_result.mappings().first()
+
+        if profile_user is None:
+            raise HTTPException(
+                status_code=404,
+                detail="User not found."
+            )
+
+        result = connection.execute(
+            text("""
+                SELECT
+                    users.id,
+                    users.username
+                FROM follows
+                JOIN users
+                    ON follows.follower_id = users.id
+                WHERE follows.followed_id = :user_id
+                ORDER BY LOWER(users.username)
+            """),
+            {"user_id": profile_user["id"]}
+        )
+
+        return [dict(row) for row in result.mappings().all()]
+
+
+@app.get("/users/{username}/following")
+def get_user_following(username: str):
+    with engine.connect() as connection:
+        user_result = connection.execute(
+            text("""
+                SELECT id
+                FROM users
+                WHERE LOWER(username) = LOWER(:username)
+            """),
+            {"username": username.strip()}
+        )
+
+        profile_user = user_result.mappings().first()
+
+        if profile_user is None:
+            raise HTTPException(
+                status_code=404,
+                detail="User not found."
+            )
+
+        result = connection.execute(
+            text("""
+                SELECT
+                    users.id,
+                    users.username
+                FROM follows
+                JOIN users
+                    ON follows.followed_id = users.id
+                WHERE follows.follower_id = :user_id
+                ORDER BY LOWER(users.username)
+            """),
+            {"user_id": profile_user["id"]}
+        )
+
+        return [dict(row) for row in result.mappings().all()]
+
+
+
+@app.get("/feed")
+def get_personalized_feed(
+    limit: int = 50,
+    current_user: dict = Depends(get_current_user)
+):
+    """Return ratings from the current user and people they follow."""
+
+    limit = max(1, min(limit, 100))
+
+    with engine.connect() as connection:
+        result = connection.execute(
+            text("""
+                SELECT
+                    r.id,
+                    r.user_id,
+                    u.username,
+                    i.id AS item_id,
+                    i.title AS item,
+                    c.name AS category,
+                    r.score,
+                    r.review,
+                    r.created_at
+                FROM ratings r
+                JOIN users u ON u.id = r.user_id
+                JOIN items i ON i.id = r.item_id
+                JOIN categories c ON c.id = i.category_id
+                WHERE
+                    r.user_id = :user_id
+                    OR r.user_id IN (
+                        SELECT followed_id
+                        FROM follows
+                        WHERE follower_id = :user_id
+                    )
+                ORDER BY r.created_at DESC
+                LIMIT :limit
+            """),
+            {
+                "user_id": current_user["id"],
+                "limit": limit
+            }
+        )
+
+        ratings = result.mappings().all()
+
+    return [
+        {
+            "id": rating["id"],
+            "user_id": rating["user_id"],
+            "username": rating["username"],
+            "item_id": rating["item_id"],
+            "item": rating["item"],
+            "category": rating["category"],
+            "score": float(rating["score"]),
+            "review": rating["review"],
+            "created_at": rating["created_at"]
+        }
+        for rating in ratings
+    ]
