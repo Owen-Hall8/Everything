@@ -476,6 +476,79 @@ def get_me(current_user: dict = Depends(get_current_user)):
     return current_user
 
 
+# Search users and return community discovery statistics
+@app.get("/users/search")
+def search_users(
+    q: str = Query(default="", max_length=50),
+    limit: int = Query(default=12, ge=1, le=50)
+):
+    search_term = q.strip()
+
+    with engine.connect() as connection:
+        result = connection.execute(
+            text("""
+                SELECT
+                    users.id,
+                    users.username,
+                    COUNT(DISTINCT ratings.id) AS total_ratings,
+                    ROUND(AVG(ratings.score), 1) AS average_score,
+
+                    (
+                        SELECT COUNT(*)
+                        FROM follows
+                        WHERE follows.followed_id = users.id
+                    ) AS follower_count,
+
+                    (
+                        SELECT COUNT(*)
+                        FROM follows
+                        WHERE follows.follower_id = users.id
+                    ) AS following_count
+
+                FROM users
+
+                LEFT JOIN ratings
+                    ON ratings.user_id = users.id
+
+                WHERE
+                    :search_term = ''
+                    OR LOWER(users.username)
+                       LIKE '%' || LOWER(:search_term) || '%'
+
+                GROUP BY users.id, users.username
+
+                ORDER BY
+                    total_ratings DESC,
+                    follower_count DESC,
+                    LOWER(users.username) ASC
+
+                LIMIT :limit
+            """),
+            {
+                "search_term": search_term,
+                "limit": limit
+            }
+        )
+
+        users = result.mappings().all()
+
+    return [
+        {
+            "id": person["id"],
+            "username": person["username"],
+            "total_ratings": person["total_ratings"],
+            "average_score": (
+                float(person["average_score"])
+                if person["average_score"] is not None
+                else None
+            ),
+            "follower_count": person["follower_count"],
+            "following_count": person["following_count"]
+        }
+        for person in users
+    ]
+
+
 @app.get("/users/{username}")
 def get_user_profile(username: str):
 
