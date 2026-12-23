@@ -1,8 +1,10 @@
 import os
 import jwt
+import csv
+import io
 
 from datetime import datetime, timedelta, timezone
-from fastapi import Depends
+from fastapi import Depends, FastAPI, HTTPException, Query, UploadFile, File
 from fastapi.security import HTTPBearer, HTTPAuthorizationCredentials
 from fastapi import FastAPI, HTTPException, Query
 from fastapi.middleware.cors import CORSMiddleware
@@ -63,6 +65,17 @@ class UserLogin(BaseModel):
     identifier: str = Field(min_length=1)
     password: str = Field(min_length=1)
 
+class ImportedRating(BaseModel):
+    item: str = Field(min_length=1, max_length=255)
+    category: str = Field(min_length=1, max_length=100)
+    score: float = Field(ge=0, le=10)
+    review: str | None = None
+
+
+class ImportCommit(BaseModel):
+    platform: str = Field(min_length=1, max_length=50)
+    rows: list[ImportedRating] = Field(max_length=2000)
+
 
 @app.get("/")
 def home():
@@ -75,13 +88,20 @@ def health_check():
 
 
 # Retrieve ratings from the database
+
 @app.get("/ratings")
-def get_ratings(limit: int = Query(default=50, ge=1, le=200)):
+def get_ratings(
+    limit: int = Query(default=20, ge=1, le=50),
+    offset: int = Query(default=0, ge=0),
+    category: str = Query(default="", max_length=100)
+):
     with engine.connect() as connection:
         result = connection.execute(
             text("""
                 SELECT
                     ratings.id,
+                    ratings.user_id,
+                    ratings.item_id,
                     users.username,
                     items.title AS item_title,
                     categories.name AS category,
@@ -92,13 +112,32 @@ def get_ratings(limit: int = Query(default=50, ge=1, le=200)):
                 JOIN users ON ratings.user_id = users.id
                 JOIN items ON ratings.item_id = items.id
                 JOIN categories ON items.category_id = categories.id
-                ORDER BY ratings.created_at DESC
+                WHERE
+                    :category = ''
+                    OR LOWER(categories.name) = LOWER(:category)
+                ORDER BY
+                    ratings.created_at DESC,
+                    ratings.id DESC
                 LIMIT :limit
+                OFFSET :offset
             """),
-            {"limit": limit}
+            {
+                "category": category.strip(),
+                "limit": limit,
+                "offset": offset
+            }
         )
 
-        return [dict(row) for row in result.mappings().all()]
+        ratings = result.mappings().all()
+
+    return [
+        {
+            **dict(rating),
+            "score": float(rating["score"])
+        }
+        for rating in ratings
+    ]
+
 
 
 # Add a new rating to the database
@@ -577,6 +616,7 @@ def get_user_profile(username: str):
             text("""
                 SELECT
                     ratings.id,
+                    items.id AS item_id,
                     items.title AS item_title,
                     categories.name AS category,
                     ratings.score,
@@ -648,7 +688,169 @@ def get_user_profile(username: str):
         },
         "ratings": ratings
     }
+# Compare the current user's taste with another user's ratings
+@app.get("/users/{username}/compare")
+def compare_users(
+    username: str,
+    current_user: dict = Depends(get_current_user)
+):
+    with engine.connect() as connection:
 
+        # Find the user being compared
+        target = connection.execute(
+            text("""
+                SELECT id, username
+                FROM users
+                WHERE LOWER(username) = LOWER(:username)
+            """),
+            {"username": username.strip()}
+        ).mappings().first()
+
+        if target is None:
+            raise HTTPException(
+                status_code=404,
+                detail="User not found."
+            )
+
+        if target["id"] == current_user["id"]:
+            raise HTTPException(
+                status_code=400,
+                detail="You cannot compare your taste with yourself."
+            )
+
+        # Find every item both users have rated
+        result = connection.execute(
+            text("""
+                SELECT
+                    i.id AS item_id,
+                    i.title AS item_title,
+                    c.name AS category,
+                    my.score AS my_score,
+                    their.score AS their_score,
+                    ABS(my.score - their.score) AS difference,
+                    my.review AS my_review,
+                    their.review AS their_review
+                FROM ratings my
+                JOIN ratings their
+                    ON their.item_id = my.item_id
+                    AND their.user_id = :target_id
+                JOIN items i
+                    ON i.id = my.item_id
+                JOIN categories c
+                    ON c.id = i.category_id
+                WHERE my.user_id = :current_user_id
+                ORDER BY
+                    ABS(my.score - their.score) ASC,
+                    i.title ASC
+            """),
+            {
+                "current_user_id": current_user["id"],
+                "target_id": target["id"]
+            }
+        )
+
+        shared_items = result.mappings().all()
+
+    # Convert database numeric values to regular floats
+    comparisons = [
+        {
+            "item_id": item["item_id"],
+            "item_title": item["item_title"],
+            "category": item["category"],
+            "my_score": float(item["my_score"]),
+            "their_score": float(item["their_score"]),
+            "difference": round(float(item["difference"]), 1),
+            "my_review": item["my_review"],
+            "their_review": item["their_review"]
+        }
+        for item in shared_items
+    ]
+
+    shared_count = len(comparisons)
+
+    if shared_count:
+        average_difference = sum(
+            item["difference"] for item in comparisons
+        ) / shared_count
+
+        compatibility = round(
+            max(0, min(100, (1 - average_difference / 10) * 100))
+        )
+
+        my_average = round(
+            sum(item["my_score"] for item in comparisons) / shared_count,
+            1
+        )
+
+        their_average = round(
+            sum(item["their_score"] for item in comparisons) / shared_count,
+            1
+        )
+    else:
+        average_difference = None
+        compatibility = None
+        my_average = None
+        their_average = None
+
+    # Closest scores first
+    agreements = sorted(
+        comparisons,
+        key=lambda item: (item["difference"], item["item_title"].lower())
+    )[:5]
+
+    # Most different scores first
+    disagreements = sorted(
+        comparisons,
+        key=lambda item: (-item["difference"], item["item_title"].lower())
+    )[:5]
+
+    # Items both users rated at least 8/10
+    shared_favorites = [
+        item for item in comparisons
+        if item["my_score"] >= 8 and item["their_score"] >= 8
+    ]
+
+    shared_favorites.sort(
+        key=lambda item: (
+            -(item["my_score"] + item["their_score"]),
+            item["item_title"].lower()
+        )
+    )
+
+    return {
+        "current_user": {
+            "id": current_user["id"],
+            "username": current_user["username"]
+        },
+        "compared_user": {
+            "id": target["id"],
+            "username": target["username"]
+        },
+        "stats": {
+            "shared_count": shared_count,
+            "compatibility": compatibility,
+            "average_difference": (
+                round(average_difference, 1)
+                if average_difference is not None
+                else None
+            ),
+            "my_average": my_average,
+            "their_average": their_average,
+            "agreements_count": sum(
+                1 for item in comparisons
+                if item["difference"] <= 1
+            ),
+            "disagreements_count": sum(
+                1 for item in comparisons
+                if item["difference"] >= 4
+            ),
+            "shared_favorites_count": len(shared_favorites)
+        },
+        "agreements": agreements,
+        "disagreements": disagreements,
+        "shared_favorites": shared_favorites,
+        "all_comparisons": comparisons
+    }
 
 @app.get("/items/search")
 def search_items(q: str, category: str = "", limit: int = 20):
@@ -764,14 +966,17 @@ def get_popular_items(limit: int = 12):
     ]
 
 
+
 @app.get("/items/{item_id}")
 def get_item(item_id: int):
     """
-    Retrieve an item's details and all its ratings.
-    Example: /items/1
+    Retrieve an item's details, ratings, score distribution,
+    review count, and related items.
     """
 
     with engine.connect() as connection:
+
+        # Get the item's main statistics.
         item_result = connection.execute(
             text("""
                 SELECT
@@ -780,7 +985,11 @@ def get_item(item_id: int):
                     i.description,
                     c.name AS category,
                     ROUND(AVG(r.score), 1) AS average_score,
-                    COUNT(r.id) AS rating_count
+                    COUNT(r.id) AS rating_count,
+                    COUNT(r.id) FILTER (
+                        WHERE r.review IS NOT NULL
+                        AND TRIM(r.review) <> ''
+                    ) AS review_count
                 FROM items i
                 JOIN categories c
                     ON c.id = i.category_id
@@ -804,10 +1013,12 @@ def get_item(item_id: int):
                 detail="Item not found."
             )
 
+        # Retrieve all ratings for this item.
         ratings_result = connection.execute(
             text("""
                 SELECT
                     r.id,
+                    r.user_id,
                     r.score,
                     r.review,
                     r.created_at,
@@ -816,12 +1027,74 @@ def get_item(item_id: int):
                 JOIN users u
                     ON u.id = r.user_id
                 WHERE r.item_id = :item_id
-                ORDER BY r.created_at DESC
+                ORDER BY
+                    r.created_at DESC,
+                    r.id DESC
             """),
             {"item_id": item_id}
         )
 
         ratings = ratings_result.mappings().all()
+
+        # Count ratings in each whole-number score bucket.
+        distribution_result = connection.execute(
+            text("""
+                SELECT
+                    buckets.score_bucket,
+                    COUNT(r.id) AS rating_count
+                FROM generate_series(0, 10) AS buckets(score_bucket)
+                LEFT JOIN ratings r
+                    ON r.item_id = :item_id
+                    AND FLOOR(r.score) = buckets.score_bucket
+                GROUP BY buckets.score_bucket
+                ORDER BY buckets.score_bucket
+            """),
+            {"item_id": item_id}
+        )
+
+        score_distribution = [
+            {
+                "score": row["score_bucket"],
+                "count": row["rating_count"]
+            }
+            for row in distribution_result.mappings().all()
+        ]
+
+        # Find other rated items in the same category.
+        related_result = connection.execute(
+            text("""
+                SELECT
+                    i.id,
+                    i.title,
+                    c.name AS category,
+                    ROUND(AVG(r.score), 1) AS average_score,
+                    COUNT(r.id) AS rating_count
+                FROM items i
+                JOIN categories c
+                    ON c.id = i.category_id
+                JOIN ratings r
+                    ON r.item_id = i.id
+                WHERE
+                    i.category_id = (
+                        SELECT category_id
+                        FROM items
+                        WHERE id = :item_id
+                    )
+                    AND i.id <> :item_id
+                GROUP BY
+                    i.id,
+                    i.title,
+                    c.name
+                ORDER BY
+                    COUNT(r.id) DESC,
+                    AVG(r.score) DESC,
+                    i.title ASC
+                LIMIT 6
+            """),
+            {"item_id": item_id}
+        )
+
+        related_items = related_result.mappings().all()
 
     return {
         "item": {
@@ -834,19 +1107,33 @@ def get_item(item_id: int):
                 if item["average_score"] is not None
                 else None
             ),
-            "rating_count": item["rating_count"]
+            "rating_count": item["rating_count"],
+            "review_count": item["review_count"]
         },
         "ratings": [
             {
                 "id": rating["id"],
+                "user_id": rating["user_id"],
                 "username": rating["username"],
                 "score": float(rating["score"]),
                 "review": rating["review"],
                 "created_at": rating["created_at"]
             }
             for rating in ratings
+        ],
+        "score_distribution": score_distribution,
+        "related_items": [
+            {
+                "id": related["id"],
+                "title": related["title"],
+                "category": related["category"],
+                "average_score": float(related["average_score"]),
+                "rating_count": related["rating_count"]
+            }
+            for related in related_items
         ]
     }
+
 
 
 @app.post("/users/{username}/follow")
@@ -1056,14 +1343,15 @@ def get_user_following(username: str):
 
 
 
+
 @app.get("/feed")
 def get_personalized_feed(
-    limit: int = 50,
+    limit: int = Query(default=20, ge=1, le=50),
+    offset: int = Query(default=0, ge=0),
+    category: str = Query(default="", max_length=100),
     current_user: dict = Depends(get_current_user)
 ):
     """Return ratings from the current user and people they follow."""
-
-    limit = max(1, min(limit, 100))
 
     with engine.connect() as connection:
         result = connection.execute(
@@ -1073,6 +1361,7 @@ def get_personalized_feed(
                     r.user_id,
                     u.username,
                     i.id AS item_id,
+                    i.title AS item_title,
                     i.title AS item,
                     c.name AS category,
                     r.score,
@@ -1083,18 +1372,29 @@ def get_personalized_feed(
                 JOIN items i ON i.id = r.item_id
                 JOIN categories c ON c.id = i.category_id
                 WHERE
-                    r.user_id = :user_id
-                    OR r.user_id IN (
-                        SELECT followed_id
-                        FROM follows
-                        WHERE follower_id = :user_id
+                    (
+                        r.user_id = :user_id
+                        OR r.user_id IN (
+                            SELECT followed_id
+                            FROM follows
+                            WHERE follower_id = :user_id
+                        )
                     )
-                ORDER BY r.created_at DESC
+                    AND (
+                        :category = ''
+                        OR LOWER(c.name) = LOWER(:category)
+                    )
+                ORDER BY
+                    r.created_at DESC,
+                    r.id DESC
                 LIMIT :limit
+                OFFSET :offset
             """),
             {
                 "user_id": current_user["id"],
-                "limit": limit
+                "category": category.strip(),
+                "limit": limit,
+                "offset": offset
             }
         )
 
@@ -1102,15 +1402,380 @@ def get_personalized_feed(
 
     return [
         {
-            "id": rating["id"],
-            "user_id": rating["user_id"],
-            "username": rating["username"],
-            "item_id": rating["item_id"],
-            "item": rating["item"],
-            "category": rating["category"],
-            "score": float(rating["score"]),
-            "review": rating["review"],
-            "created_at": rating["created_at"]
+            **dict(rating),
+            "score": float(rating["score"])
         }
         for rating in ratings
     ]
+
+# ==========================================
+# SPRINT 5: EXTERNAL PLATFORM IMPORTS
+# ==========================================
+
+def clean_csv_value(value):
+    """Convert CSV values into clean strings."""
+    if value is None:
+        return ""
+
+    return str(value).strip()
+
+
+def parse_import_rating(value):
+    """Convert a source rating to EVERYTHING.'s 0-10 scale."""
+
+    cleaned = clean_csv_value(value)
+
+    if not cleaned:
+        return None
+
+    try:
+        original_score = float(cleaned)
+    except ValueError:
+        return None
+
+    if original_score < 0 or original_score > 5:
+        return None
+
+    return original_score * 2
+
+
+def parse_import_csv(file_contents: bytes, platform: str):
+    """Parse supported platform CSV exports into normalized ratings."""
+
+    try:
+        decoded = file_contents.decode("utf-8-sig")
+    except UnicodeDecodeError:
+        raise HTTPException(
+            status_code=400,
+            detail="The CSV file must use UTF-8 encoding."
+        )
+
+    reader = csv.DictReader(io.StringIO(decoded))
+
+    if not reader.fieldnames:
+        raise HTTPException(
+            status_code=400,
+            detail="The CSV file does not contain column headers."
+        )
+
+    headers = {
+        header.strip().lower(): header
+        for header in reader.fieldnames
+        if header
+    }
+
+    parsed_rows = []
+    skipped_rows = []
+
+    if platform == "letterboxd":
+        required = ["name", "rating"]
+
+        if not all(column in headers for column in required):
+            raise HTTPException(
+                status_code=400,
+                detail="This does not look like a supported Letterboxd ratings CSV."
+            )
+
+        title_column = headers["name"]
+        score_column = headers["rating"]
+        review_column = None
+        category = "Movie"
+
+    elif platform == "goodreads":
+        required = ["title", "my rating"]
+
+        if not all(column in headers for column in required):
+            raise HTTPException(
+                status_code=400,
+                detail="This does not look like a supported Goodreads export."
+            )
+
+        title_column = headers["title"]
+        score_column = headers["my rating"]
+        review_column = headers.get("my review")
+        category = "Book"
+
+    else:
+        raise HTTPException(
+            status_code=400,
+            detail="Unsupported import platform."
+        )
+
+    for row_number, row in enumerate(reader, start=2):
+
+        title = clean_csv_value(row.get(title_column))
+        original_rating = clean_csv_value(row.get(score_column))
+
+        # Skip entries without a title or numerical rating.
+        if not title or not original_rating:
+            skipped_rows.append({
+                "row_number": row_number,
+                "reason": "Missing title or rating."
+            })
+            continue
+
+        score = parse_import_rating(original_rating)
+
+        if score is None:
+            skipped_rows.append({
+                "row_number": row_number,
+                "reason": "Rating must be a valid number between 0 and 5."
+            })
+            continue
+
+        review = (
+            clean_csv_value(row.get(review_column))
+            if review_column else ""
+        )
+
+        parsed_rows.append({
+            "item": title,
+            "category": category,
+            "score": score,
+            "review": review or None,
+            "row_number": row_number
+        })
+
+        if len(parsed_rows) > 2000:
+            raise HTTPException(
+                status_code=400,
+                detail="Please limit each import to 2,000 rated items."
+            )
+
+    return parsed_rows, skipped_rows
+
+
+@app.post("/imports/preview")
+def preview_import(
+    platform: str = Query(...),
+    file: UploadFile = File(...),
+    current_user: dict = Depends(get_current_user)
+):
+    """Preview a CSV import without changing the database."""
+
+    platform = platform.strip().lower()
+
+    if platform not in ["letterboxd", "goodreads"]:
+        raise HTTPException(
+            status_code=400,
+            detail="Unsupported import platform."
+        )
+
+    if not file.filename.lower().endswith(".csv"):
+        raise HTTPException(
+            status_code=400,
+            detail="Please upload a CSV file."
+        )
+
+    file_contents = file.file.read()
+
+    if len(file_contents) > 10 * 1024 * 1024:
+        raise HTTPException(
+            status_code=400,
+            detail="The CSV file cannot exceed 10 MB."
+        )
+
+    parsed_rows, skipped_rows = parse_import_csv(
+        file_contents,
+        platform
+    )
+
+    seen_in_file = set()
+    preview_rows = []
+
+    with engine.connect() as connection:
+
+        for row in parsed_rows:
+
+            normalized_title = row["item"].strip().lower()
+            key = (row["category"].lower(), normalized_title)
+
+            if key in seen_in_file:
+                status = "duplicate_in_file"
+
+            else:
+                seen_in_file.add(key)
+
+                existing = connection.execute(
+                    text("""
+                        SELECT EXISTS (
+                            SELECT 1
+                            FROM ratings r
+                            JOIN items i ON i.id = r.item_id
+                            JOIN categories c ON c.id = i.category_id
+                            WHERE r.user_id = :user_id
+                              AND LOWER(c.name) = LOWER(:category)
+                              AND LOWER(TRIM(i.title)) = LOWER(TRIM(:title))
+                        )
+                    """),
+                    {
+                        "user_id": current_user["id"],
+                        "category": row["category"],
+                        "title": row["item"]
+                    }
+                ).scalar()
+
+                status = (
+                    "already_rated"
+                    if existing
+                    else "ready"
+                )
+
+            preview_rows.append({
+                **row,
+                "status": status
+            })
+
+    return {
+        "platform": platform,
+        "total_rows": len(preview_rows),
+        "ready_count": sum(
+            1 for row in preview_rows
+            if row["status"] == "ready"
+        ),
+        "already_rated_count": sum(
+            1 for row in preview_rows
+            if row["status"] == "already_rated"
+        ),
+        "duplicate_in_file_count": sum(
+            1 for row in preview_rows
+            if row["status"] == "duplicate_in_file"
+        ),
+        "skipped_count": len(skipped_rows),
+        "rows": preview_rows,
+        "skipped_rows": skipped_rows
+    }
+
+
+@app.post("/imports/commit")
+def commit_import(
+    imported: ImportCommit,
+    current_user: dict = Depends(get_current_user)
+):
+    """Save validated imported ratings without overwriting existing ones."""
+
+    platform = imported.platform.strip().lower()
+
+    if platform not in ["letterboxd", "goodreads"]:
+        raise HTTPException(
+            status_code=400,
+            detail="Unsupported import platform."
+        )
+
+    imported_count = 0
+    skipped_count = 0
+    seen_in_batch = set()
+
+    with engine.begin() as connection:
+
+        for row in imported.rows:
+
+            title = row.item.strip()
+            category_name = row.category.strip()
+
+            key = (category_name.lower(), title.lower())
+
+            if key in seen_in_batch:
+                skipped_count += 1
+                continue
+
+            seen_in_batch.add(key)
+
+            # Find the category, ignoring capitalization.
+            category_id = connection.execute(
+                text("""
+                    SELECT id
+                    FROM categories
+                    WHERE LOWER(name) = LOWER(:name)
+                    LIMIT 1
+                """),
+                {"name": category_name}
+            ).scalar_one_or_none()
+
+            if category_id is None:
+                category_id = connection.execute(
+                    text("""
+                        INSERT INTO categories (name)
+                        VALUES (:name)
+                        ON CONFLICT (name) DO NOTHING
+                        RETURNING id
+                    """),
+                    {"name": category_name}
+                ).scalar_one_or_none()
+
+            if category_id is None:
+                category_id = connection.execute(
+                    text("""
+                        SELECT id
+                        FROM categories
+                        WHERE LOWER(name) = LOWER(:name)
+                        LIMIT 1
+                    """),
+                    {"name": category_name}
+                ).scalar_one()
+
+            # Find or create the catalog item.
+            item_id = connection.execute(
+                text("""
+                    SELECT id
+                    FROM items
+                    WHERE category_id = :category_id
+                      AND LOWER(TRIM(title)) = LOWER(TRIM(:title))
+                    LIMIT 1
+                """),
+                {
+                    "category_id": category_id,
+                    "title": title
+                }
+            ).scalar_one_or_none()
+
+            if item_id is None:
+                item_id = connection.execute(
+                    text("""
+                        INSERT INTO items (title, category_id)
+                        VALUES (:title, :category_id)
+                        RETURNING id
+                    """),
+                    {
+                        "title": title,
+                        "category_id": category_id
+                    }
+                ).scalar_one()
+
+            # Insert only if this user has not already rated the item.
+            inserted = connection.execute(
+                text("""
+                    INSERT INTO ratings (
+                        user_id,
+                        item_id,
+                        score,
+                        review
+                    )
+                    VALUES (
+                        :user_id,
+                        :item_id,
+                        :score,
+                        :review
+                    )
+                    ON CONFLICT (user_id, item_id) DO NOTHING
+                    RETURNING id
+                """),
+                {
+                    "user_id": current_user["id"],
+                    "item_id": item_id,
+                    "score": row.score,
+                    "review": row.review
+                }
+            ).scalar_one_or_none()
+
+            if inserted is not None:
+                imported_count += 1
+            else:
+                skipped_count += 1
+
+    return {
+        "message": "Import completed.",
+        "platform": platform,
+        "imported_count": imported_count,
+        "skipped_count": skipped_count
+    }
