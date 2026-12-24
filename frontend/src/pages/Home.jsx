@@ -1,56 +1,158 @@
 
-import { useEffect, useState } from "react";
+import { useCallback, useEffect, useState } from "react";
 import { Link } from "react-router-dom";
+import { useAuth } from "../context/AuthContext";
+
+const API_URL = "http://127.0.0.1:8000";
+const PAGE_SIZE = 20;
 
 function Home() {
   const [ratings, setRatings] = useState([]);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState("");
+  const { user, token, isLoggedIn, logout } = useAuth();
 
   const [selectedCategory, setSelectedCategory] = useState("All");
+  const [hasMore, setHasMore] = useState(false);
+  const [loadingMore, setLoadingMore] = useState(false);
+  const [feedMode, setFeedMode] = useState("Everyone");
+  const activeFeedMode = isLoggedIn ? feedMode : "Everyone";
+  const [editingRatingId, setEditingRatingId] = useState(null);
+  const [editScore, setEditScore] = useState("");
+  const [editReview, setEditReview] = useState("");
+  const [isSaving, setIsSaving] = useState(false);
+  const [deletingRatingId, setDeletingRatingId] = useState(null);
+  const [actionError, setActionError] = useState("");
+  const [actionSuccess, setActionSuccess] = useState("");
 
-const categories = [
-  "All",
-  "Movie",
-  "Book",
-  "Restaurant",
-  "Food & Drink",
-  "Music",
-  "Video Game",
-  "Product",
-  "Other",
-];
+  const categories = [
+    "All",
+    "Movie",
+    "Book",
+    "Restaurant",
+    "Food & Drink",
+    "Music",
+    "Video Game",
+    "Product",
+    "Other",
+  ];
 
-const filteredRatings =
-  selectedCategory === "All"
-    ? ratings
-    : ratings.filter(
-        (rating) => rating.category === selectedCategory
-      );
+  const filteredRatings =
+    selectedCategory === "All"
+      ? ratings
+      : ratings.filter(
+          (rating) => rating.category === selectedCategory
+        );
 
-  async function fetchRatings() {
-    setLoading(true);
-    setError("");
+  
 
-    try {
-      const response = await fetch("http://127.0.0.1:8000/ratings");
 
-      if (!response.ok) {
-        throw new Error("Could not load ratings.");
-      }
+const fetchRatings = useCallback(async () => {
+  setLoading(true);
+  setError("");
+  setHasMore(false);
 
-      const data = await response.json();
-      setRatings(data);
-    } catch (err) {
-      setError(err.message);
-    } finally {
-      setLoading(false);
+  try {
+    const endpoint =
+      activeFeedMode === "Following"
+        ? `${API_URL}/feed`
+        : `${API_URL}/ratings`;
+
+    const params = new URLSearchParams({
+      limit: String(PAGE_SIZE),
+      offset: "0",
+    });
+
+    if (selectedCategory !== "All") {
+      params.set("category", selectedCategory);
     }
-  }
 
-  useEffect(() => {
-    fetchRatings();
-  }, []);
+    const response = await fetch(
+      `${endpoint}?${params.toString()}`,
+      {
+        headers:
+          activeFeedMode === "Following"
+            ? { Authorization: `Bearer ${token}` }
+            : {},
+      }
+    );
+
+    const data = await response.json();
+
+    if (!response.ok) {
+      throw new Error(data.detail || "Could not load ratings.");
+    }
+
+    setRatings(data);
+    setHasMore(data.length === PAGE_SIZE);
+  } catch (err) {
+    setError(err.message || "Something went wrong.");
+  } finally {
+    setLoading(false);
+  }
+}, [activeFeedMode, token, selectedCategory]);
+
+
+useEffect(() => {
+  fetchRatings();
+}, [fetchRatings]);
+
+
+const fetchMoreRatings = useCallback(async () => {
+  if (!hasMore || loadingMore || loading) return;
+
+  setLoadingMore(true);
+  setActionError("");
+
+  try {
+    const endpoint =
+      activeFeedMode === "Following"
+        ? `${API_URL}/feed`
+        : `${API_URL}/ratings`;
+
+    const params = new URLSearchParams({
+      limit: String(PAGE_SIZE),
+      offset: String(ratings.length),
+    });
+
+    if (selectedCategory !== "All") {
+      params.set("category", selectedCategory);
+    }
+
+    const response = await fetch(
+      `${endpoint}?${params.toString()}`,
+      {
+        headers:
+          activeFeedMode === "Following"
+            ? { Authorization: `Bearer ${token}` }
+            : {},
+      }
+    );
+
+    const data = await response.json();
+
+    if (!response.ok) {
+      throw new Error(data.detail || "Could not load more ratings.");
+    }
+
+    setRatings((previous) => [...previous, ...data]);
+    setHasMore(data.length === PAGE_SIZE);
+  } catch (err) {
+    setActionError(err.message || "Could not load more ratings.");
+  } finally {
+    setLoadingMore(false);
+  }
+}, [
+  activeFeedMode,
+  token,
+  selectedCategory,
+  ratings.length,
+  hasMore,
+  loadingMore,
+  loading,
+]);
+
+
 
   function formatDate(dateString) {
     const date = new Date(dateString);
@@ -64,25 +166,119 @@ const filteredRatings =
     return date.toLocaleDateString();
   }
 
+  function startEditing(rating) {
+    setEditingRatingId(rating.id);
+    setEditScore(String(rating.score));
+    setEditReview(rating.review || "");
+    setActionError("");
+    setActionSuccess("");
+  }
+
+  function cancelEditing() {
+    setEditingRatingId(null);
+    setEditScore("");
+    setEditReview("");
+    setActionError("");
+  }
+
+  async function saveRating(ratingId) {
+    const score = Number(editScore);
+
+    if (
+      editScore.trim() === "" ||
+      !Number.isFinite(score) ||
+      score < 0 ||
+      score > 10
+    ) {
+      setActionError("Please enter a score between 0 and 10.");
+      return;
+    }
+
+    if (!token) {
+      setActionError("Please log in again to edit your rating.");
+      return;
+    }
+
+    setIsSaving(true);
+    setActionError("");
+    setActionSuccess("");
+
+    try {
+      const response = await fetch(`${API_URL}/ratings/${ratingId}`, {
+        method: "PUT",
+        headers: {
+          "Content-Type": "application/json",
+          Authorization: `Bearer ${token}`,
+        },
+        body: JSON.stringify({
+          score,
+          review: editReview,
+        }),
+      });
+
+      const data = await response.json();
+
+      if (!response.ok) {
+        throw new Error(data.detail || "Could not update rating.");
+      }
+
+      setEditingRatingId(null);
+      setActionSuccess("Rating updated successfully.");
+      await fetchRatings();
+    } catch (err) {
+      setActionError(err.message || "Something went wrong.");
+    } finally {
+      setIsSaving(false);
+    }
+  }
+
+  async function deleteRating(ratingId) {
+    const confirmed = window.confirm(
+      "Are you sure you want to permanently delete this rating?"
+    );
+
+    if (!confirmed) return;
+
+    if (!token) {
+      setActionError("Please log in again to delete your rating.");
+      return;
+    }
+
+    setDeletingRatingId(ratingId);
+    setActionError("");
+    setActionSuccess("");
+
+    try {
+      const response = await fetch(`${API_URL}/ratings/${ratingId}`, {
+        method: "DELETE",
+        headers: {
+          Authorization: `Bearer ${token}`,
+        },
+      });
+
+      const data = await response.json();
+
+      if (!response.ok) {
+        throw new Error(data.detail || "Could not delete rating.");
+      }
+
+      if (editingRatingId === ratingId) {
+        cancelEditing();
+      }
+
+      setActionSuccess("Rating deleted successfully.");
+      await fetchRatings();
+    } catch (err) {
+      setActionError(err.message || "Something went wrong.");
+    } finally {
+      setDeletingRatingId(null);
+    }
+  }
+
   return (
     <div className="app">
-      <nav className="navbar">
-        <Link to="/" className="logo">EVERYTHING.</Link>
-
-        <div className="nav-links">
-          <Link to="/">Home</Link>
-          <a href="#explore">Explore</a>
-          <a href="#friends">Friends</a>
-          <a href="#profile">Profile</a>
-        </div>
-
-        <Link to="/add" className="add-button">
-          + Add Rating
-        </Link>
-      </nav>
 
       <main className="home-content">
-
         <section className="welcome">
           <div className="welcome-text">
             <span className="eyebrow">YOUR WORLD, YOUR RATINGS</span>
@@ -94,6 +290,10 @@ const filteredRatings =
 
             <Link to="/add" className="primary-button">
               + Add a Rating
+            </Link>
+
+            <Link to="/people" className="people-home-link">
+              Find People →
             </Link>
           </div>
 
@@ -112,8 +312,17 @@ const filteredRatings =
           <div className="feed-heading">
             <div>
               <span className="eyebrow">THE COMMUNITY</span>
-              <h2>Recent Activity</h2>
-              <p>See what's being rated lately.</p>
+              <h2>
+                {activeFeedMode === "Following"
+                  ? "Following"
+                  : "Recent Activity"}
+              </h2>
+
+              <p>
+                {activeFeedMode === "Following"
+                  ? "Ratings from you and people you follow."
+                  : "See what's being rated across the community."}
+              </p>
             </div>
 
             <button
@@ -124,6 +333,24 @@ const filteredRatings =
               ↻ Refresh
             </button>
           </div>
+          {isLoggedIn && (
+            <div className="feed-mode-switch">
+              <button
+                className={activeFeedMode === "Following" ? "active" : ""}
+                onClick={() => setFeedMode("Following")}
+              >
+                Following
+              </button>
+
+              <button
+                className={activeFeedMode === "Everyone" ? "active" : ""}
+                onClick={() => setFeedMode("Everyone")}
+              >
+                Everyone
+              </button>
+            </div>
+          )}
+
           <div className="category-filters">
             {categories.map((category) => (
               <button
@@ -136,12 +363,18 @@ const filteredRatings =
                 {category === "All" ? "All Ratings" : category}
               </button>
             ))}
-          </div>  
+          </div>
+
+          {actionError && (
+            <p className="rating-action-error">{actionError}</p>
+          )}
+
+          {actionSuccess && (
+            <p className="rating-action-success">{actionSuccess}</p>
+          )}
 
           {loading && (
-            <div className="feed-message">
-              Loading ratings...
-            </div>
+            <div className="feed-message">Loading ratings...</div>
           )}
 
           {error && (
@@ -150,20 +383,45 @@ const filteredRatings =
               <button onClick={fetchRatings}>Try again</button>
             </div>
           )}
-
           {!loading && !error && ratings.length === 0 && (
             <div className="empty-feed">
               <div className="empty-icon">✦</div>
-              <h3>Your feed is waiting.</h3>
+
+              <h3>
+                {selectedCategory !== "All"
+                  ? `No ${selectedCategory} ratings yet.`
+                  : activeFeedMode === "Following"
+                    ? "Your following feed is quiet."
+                    : "Your feed is waiting."}
+              </h3>
+
               <p>
-                Be the first to share something you've watched,
-                read, eaten, played, or experienced.
+                {selectedCategory !== "All"
+                  ? "Try another category or view all activity."
+                  : activeFeedMode === "Following"
+                    ? "Discover more people to follow and their ratings will show up here."
+                    : "Be the first to share something you've watched, read, eaten, played, or experienced."}
               </p>
-              <Link to="/add" className="primary-button">
-                Add Your First Rating
-              </Link>
+
+              {selectedCategory !== "All" ? (
+                <button
+                  className="primary-button"
+                  onClick={() => setSelectedCategory("All")}
+                >
+                  Show All Ratings
+                </button>
+              ) : activeFeedMode === "Following" ? (
+                <Link to="/people" className="primary-button">
+                  Discover People
+                </Link>
+              ) : (
+                <Link to="/add" className="primary-button">
+                  Add Your First Rating
+                </Link>
+              )}
             </div>
           )}
+
 
           {!loading && !error && filteredRatings.length === 0 && ratings.length > 0 && (
             <div className="feed-message">
@@ -173,44 +431,158 @@ const filteredRatings =
 
           {!loading && !error && filteredRatings.length > 0 && (
             <div className="rating-list">
-              {filteredRatings.map((rating) => (
-                <article className="rating-card" key={rating.id}>
-                  <div className="rating-card-top">
-                    <div className="user-avatar">
-                      {rating.username?.charAt(0).toUpperCase() || "?"}
+              {filteredRatings.map((rating) => {
+                const isOwnRating =
+                  isLoggedIn &&
+                  user?.username?.toLowerCase() ===
+                    rating.username?.toLowerCase();
+
+                const isEditing = editingRatingId === rating.id;
+
+                return (
+                  <article className="rating-card" key={rating.id}>
+                    <div className="rating-card-top">
+                      <Link
+                        to={`/users/${encodeURIComponent(rating.username)}`}
+                        className="user-avatar-link"
+                        aria-label={`View ${rating.username}'s profile`}
+                      >
+                        <div className="user-avatar">
+                          {rating.username?.charAt(0).toUpperCase() || "?"}
+                        </div>
+                      </Link>
+
+                      <div className="rating-user">
+                        <Link
+                          to={`/users/${encodeURIComponent(rating.username)}`}
+                          className="rating-username"
+                        >
+                          {rating.username}
+                        </Link>
+
+                        <span>
+                          rated something · {formatDate(rating.created_at)}
+                        </span>
+                      </div>
+
+                      <span className="category-tag">
+                        {rating.category}
+                      </span>
                     </div>
 
-                    <div className="rating-user">
-                      <strong>{rating.username}</strong>
-                      <span>{formatDate(rating.created_at)}</span>
-                    </div>
+                    <div className="rating-card-body">
+                      <div>
+                        <h3>
+                          <Link
+                            to={`/items/${rating.item_id}`}
+                            className="rating-item-link"
+                          >
+                            {rating.item_title || rating.item}
+                          </Link>
+                        </h3>
 
-                    <span className="category-tag">
-                      {rating.category}
-                    </span>
-                  </div>
+                        {!isEditing && rating.review && (
+                          <p className="rating-review">
+                            "{rating.review}"
+                          </p>
+                        )}
+                      </div>
 
-                  <div className="rating-card-body">
-                    <div>
-                      <h3>{rating.item_title}</h3>
-                      {rating.review && (
-                        <p className="rating-review">
-                          "{rating.review}"
-                        </p>
+                      {!isEditing && (
+                        <div className="rating-score">
+                          <strong>{Number(rating.score).toFixed(1)}</strong>
+                          <span>/ 10</span>
+                        </div>
                       )}
                     </div>
 
-                    <div className="rating-score">
-                      <strong>{Number(rating.score).toFixed(1)}</strong>
-                      <span>/ 10</span>
-                    </div>
-                  </div>
-                </article>
-              ))}
+                    {isEditing && (
+                      <div className="rating-edit-form">
+                        <label>
+                          Score (0–10)
+                          <input
+                            type="number"
+                            min="0"
+                            max="10"
+                            step="0.1"
+                            value={editScore}
+                            onChange={(e) => setEditScore(e.target.value)}
+                          />
+                        </label>
+
+                        <label>
+                          Review
+                          <textarea
+                            rows="4"
+                            value={editReview}
+                            onChange={(e) => setEditReview(e.target.value)}
+                            placeholder="Write your thoughts..."
+                          />
+                        </label>
+
+                        <div className="rating-edit-actions">
+                          <button
+                            className="save-rating-button"
+                            onClick={() => saveRating(rating.id)}
+                            disabled={isSaving}
+                          >
+                            {isSaving ? "Saving..." : "Save changes"}
+                          </button>
+
+                          <button
+                            className="cancel-rating-button"
+                            onClick={cancelEditing}
+                            disabled={isSaving}
+                          >
+                            Cancel
+                          </button>
+                        </div>
+                      </div>
+                    )}
+
+                    {isOwnRating && !isEditing && (
+                      <div className="rating-management-actions">
+                        <button
+                          className="edit-rating-button"
+                          onClick={() => startEditing(rating)}
+                        >
+                          Edit
+                        </button>
+
+                        <button
+                          className="delete-rating-button"
+                          onClick={() => deleteRating(rating.id)}
+                          disabled={deletingRatingId === rating.id}
+                        >
+                          {deletingRatingId === rating.id
+                            ? "Deleting..."
+                            : "Delete"}
+                        </button>
+                      </div>
+                    )}
+                  </article>
+                );
+              })}
             </div>
           )}
-        </section>
+          {hasMore && (
+            <div className="feed-load-more-container">
+              <button
+                className="feed-load-more"
+                onClick={fetchMoreRatings}
+                disabled={loadingMore}
+              >
+                {loadingMore ? "Loading..." : "Load More Ratings"}
+              </button>
+            </div>
+          )}
 
+          {!hasMore && ratings.length > 0 && (
+            <p className="feed-end-message">
+              You're all caught up.
+            </p>
+          )}
+        </section>
       </main>
 
       <footer className="site-footer">

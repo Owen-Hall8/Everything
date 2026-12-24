@@ -1,171 +1,297 @@
 
-import { useState } from "react";
+import { useEffect, useState } from "react";
 import { Link, useNavigate } from "react-router-dom";
+import { useAuth } from "../context/AuthContext";
+
+const categories = [
+  "Movie",
+  "Book",
+  "Restaurant",
+  "Food & Drink",
+  "Music",
+  "Video Game",
+  "Product",
+  "Other",
+];
 
 function AddRating() {
+  const { token } = useAuth();
   const navigate = useNavigate();
 
-  const [item, setItem] = useState("");
+  const [itemName, setItemName] = useState("");
   const [category, setCategory] = useState("Movie");
-  const [rating, setRating] = useState(8.0);
+  const [selectedItem, setSelectedItem] = useState(null);
+  const [searchResults, setSearchResults] = useState([]);
+  const [searching, setSearching] = useState(false);
+
+  const [score, setScore] = useState("8.0");
   const [review, setReview] = useState("");
+
+  const [saving, setSaving] = useState(false);
   const [error, setError] = useState("");
-  const [isSubmitting, setIsSubmitting] = useState(false);
+  const [success, setSuccess] = useState("");
 
-  async function handleSubmit(e) {
-    e.preventDefault();
-    setError("");
-
-    if (!item.trim()) {
-      setError("Please enter something to rate.");
+  // Search the existing catalog as the user types.
+  useEffect(() => {
+    if (selectedItem || itemName.trim().length < 2) {
+      setSearchResults([]);
+      setSearching(false);
       return;
     }
 
-    setIsSubmitting(true);
+    const controller = new AbortController();
+
+    const timeout = setTimeout(async () => {
+      setSearching(true);
+
+      try {
+        const params = new URLSearchParams({
+          q: itemName.trim(),
+          category,
+          limit: "10",
+        });
+
+        const response = await fetch(
+          `http://127.0.0.1:8000/items/search?${params}`,
+          { signal: controller.signal }
+        );
+
+        if (!response.ok) {
+          throw new Error("Catalog search failed.");
+        }
+
+        const data = await response.json();
+        setSearchResults(data);
+      } catch (err) {
+        if (err.name !== "AbortError") {
+          setSearchResults([]);
+        }
+      } finally {
+        if (!controller.signal.aborted) {
+          setSearching(false);
+        }
+      }
+    }, 300);
+
+    return () => {
+      clearTimeout(timeout);
+      controller.abort();
+    };
+  }, [itemName, category, selectedItem]);
+
+  function handleItemChange(value) {
+    setItemName(value);
+    setSelectedItem(null);
+    setError("");
+    setSuccess("");
+  }
+
+  function selectItem(item) {
+    setSelectedItem(item);
+    setItemName(item.title);
+    setCategory(item.category);
+    setSearchResults([]);
+  }
+
+  function clearSelection() {
+    setSelectedItem(null);
+    setItemName("");
+    setSearchResults([]);
+  }
+
+  async function handleSubmit(event) {
+    event.preventDefault();
+
+    setError("");
+    setSuccess("");
+
+    const title = selectedItem
+      ? selectedItem.title
+      : itemName.trim();
+
+    const numericScore = Number(score);
+
+    if (!title) {
+      setError("Please enter an item name.");
+      return;
+    }
+
+    if (!Number.isFinite(numericScore) || numericScore < 0 || numericScore > 10) {
+      setError("Your score must be between 0 and 10.");
+      return;
+    }
+
+    setSaving(true);
 
     try {
-      const response = await fetch("http://127.0.0.1:8000/ratings", {
-        method: "POST",
-        headers: {
-          "Content-Type": "application/json",
-        },
-        body: JSON.stringify({
-          item: item.trim(),
-          category,
-          score: Number(rating),
-          review: review.trim() || null,
-        }),
-      });
+      const response = await fetch(
+        "http://127.0.0.1:8000/ratings",
+        {
+          method: "POST",
+          headers: {
+            "Content-Type": "application/json",
+            Authorization: `Bearer ${token}`,
+          },
+          body: JSON.stringify({
+            item: title,
+            category: selectedItem
+              ? selectedItem.category
+              : category,
+            score: numericScore,
+            review: review.trim() || null,
+          }),
+        }
+      );
 
       const data = await response.json();
 
       if (!response.ok) {
-        throw new Error(data.detail || "Could not save your rating.");
+        throw new Error(
+          data.detail || "Unable to submit your rating."
+        );
       }
 
-      navigate("/");
+      setSuccess("Your rating was submitted successfully!");
+
+      // Return to the activity feed after a successful submission.
+      setTimeout(() => navigate("/"), 900);
     } catch (err) {
-      setError(err.message);
+      setError(err.message || "Something went wrong.");
     } finally {
-      setIsSubmitting(false);
+      setSaving(false);
     }
   }
 
   return (
-    <div className="app">
-      <nav className="navbar">
-        <Link to="/" className="logo">EVERYTHING.</Link>
+    <main className="catalog-page">
+      <div className="catalog-breadcrumb">
+        <Link to="/">Home</Link>
+        <span>/</span>
+        <span>Add Rating</span>
+      </div>
 
-        <div className="nav-links">
-          <Link to="/">Home</Link>
-          <a href="/#explore">Explore</a>
-          <a href="/#friends">Friends</a>
-          <a href="/#profile">Profile</a>
-        </div>
+      <header className="explore-heading">
+        <p className="catalog-eyebrow">Your opinion matters</p>
+        <h1>Add a Rating</h1>
+        <p>Find something in the catalog or add something new.</p>
+      </header>
 
-        <Link to="/" className="add-button">
-          Cancel
-        </Link>
-      </nav>
+      <form className="add-rating-form" onSubmit={handleSubmit}>
+        <label htmlFor="rating-item">What are you rating?</label>
 
-      <main className="add-page">
-        <div className="add-page-heading">
-          <span className="eyebrow">MAKE IT COUNT</span>
-          <h1>What did you think?</h1>
-          <p>
-            Give something a rating. Anything is fair game.
-          </p>
-        </div>
+        <div className="rating-item-input">
+          <input
+            id="rating-item"
+            type="text"
+            value={itemName}
+            onChange={(event) => handleItemChange(event.target.value)}
+            placeholder="Search for a movie, book, restaurant..."
+            autoComplete="off"
+            required
+          />
 
-        <form className="rating-form" onSubmit={handleSubmit}>
-          <div className="form-section">
-            <label htmlFor="item">What are you rating?</label>
-            <input
-              id="item"
-              type="text"
-              placeholder="e.g. Interstellar, The Great Gatsby, ..."
-              value={item}
-              onChange={(e) => setItem(e.target.value)}
-              required
-            />
-          </div>
-
-          <div className="form-section">
-            <label htmlFor="category">Choose a category</label>
-            <select
-              id="category"
-              value={category}
-              onChange={(e) => setCategory(e.target.value)}
+          {selectedItem && (
+            <button
+              type="button"
+              className="clear-item-button"
+              onClick={clearSelection}
             >
-              <option>Movie</option>
-              <option>Book</option>
-              <option>Restaurant</option>
-              <option>Food & Drink</option>
-              <option>Music</option>
-              <option>Video Game</option>
-              <option>Product</option>
-              <option>Other</option>
-            </select>
+              Change
+            </button>
+          )}
+        </div>
+
+        {searching && (
+          <p className="catalog-helper">Searching the catalog...</p>
+        )}
+
+        {!selectedItem && searchResults.length > 0 && (
+          <div className="rating-search-results">
+            {searchResults.map((item) => (
+              <button
+                type="button"
+                key={item.id}
+                className="rating-search-result"
+                onClick={() => selectItem(item)}
+              >
+                <span>
+                  <strong>{item.title}</strong>
+                  <small>{item.category}</small>
+                </span>
+
+                <span className="rating-search-score">
+                  {item.average_score !== null
+                    ? Number(item.average_score).toFixed(1)
+                    : "—"}
+                  <small>{item.rating_count} ratings</small>
+                </span>
+              </button>
+            ))}
           </div>
+        )}
 
-          <div className="form-section score-section">
-            <div className="score-heading">
-              <label htmlFor="rating">Your rating</label>
-              <div className="large-score">
-                {Number(rating).toFixed(1)}
-                <span> / 10</span>
-              </div>
-            </div>
-
-            <input
-              id="rating"
-              className="rating-slider"
-              type="range"
-              min="0"
-              max="10"
-              step="0.1"
-              value={rating}
-              onChange={(e) => setRating(Number(e.target.value))}
-            />
-
-            <div className="slider-labels">
-              <span>Not for me</span>
-              <span>Absolutely loved it</span>
-            </div>
-          </div>
-
-          <div className="form-section">
-            <label htmlFor="review">
-              Write a review <span className="optional">(optional)</span>
-            </label>
-            <textarea
-              id="review"
-              placeholder="What stood out? What did you love or dislike?"
-              value={review}
-              onChange={(e) => setReview(e.target.value)}
-              rows="4"
-            />
-          </div>
-
-          {error && (
-            <div className="form-error">{error}</div>
+        {!selectedItem &&
+          itemName.trim().length >= 2 &&
+          !searching &&
+          searchResults.length === 0 && (
+            <p className="catalog-helper">
+              No matching items found. You can create a new catalog item
+              by submitting your rating.
+            </p>
           )}
 
-          <button
-            type="submit"
-            className="publish-button"
-            disabled={isSubmitting}
-          >
-            {isSubmitting ? "Publishing..." : "Publish Rating"}
-            {!isSubmitting && <span>→</span>}
-          </button>
-
-          <p className="form-note">
-            Your rating will be added to the community activity feed.
+        {selectedItem && (
+          <p className="selected-item-message">
+            Selected existing item: {selectedItem.title}
           </p>
-        </form>
-      </main>
-    </div>
+        )}
+
+        {!selectedItem && (
+          <>
+            <label htmlFor="rating-category">Category</label>
+            <select
+              id="rating-category"
+              value={category}
+              onChange={(event) => setCategory(event.target.value)}
+            >
+              {categories.map((name) => (
+                <option key={name} value={name}>
+                  {name}
+                </option>
+              ))}
+            </select>
+          </>
+        )}
+
+        <label htmlFor="rating-score">Your score (0–10)</label>
+        <input
+          id="rating-score"
+          type="number"
+          min="0"
+          max="10"
+          step="0.1"
+          value={score}
+          onChange={(event) => setScore(event.target.value)}
+          required
+        />
+
+        <label htmlFor="rating-review">Written review (optional)</label>
+        <textarea
+          id="rating-review"
+          rows="5"
+          value={review}
+          onChange={(event) => setReview(event.target.value)}
+          placeholder="What did you think?"
+        />
+
+        {error && <p className="catalog-error">{error}</p>}
+        {success && <p className="catalog-success">{success}</p>}
+
+        <button type="submit" disabled={saving}>
+          {saving ? "Submitting..." : "Submit Rating"}
+        </button>
+      </form>
+    </main>
   );
 }
 

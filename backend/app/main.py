@@ -74,7 +74,7 @@ class ImportedRating(BaseModel):
 
 class ImportCommit(BaseModel):
     platform: str = Field(min_length=1, max_length=50)
-    rows: list[ImportedRating] = Field(max_length=2000)
+    rows: list[ImportedRating] = Field(max_length=10000)
 
 
 @app.get("/")
@@ -1416,32 +1416,22 @@ def clean_csv_value(value):
     """Convert CSV values into clean strings."""
     if value is None:
         return ""
-
     return str(value).strip()
 
 
-def parse_import_rating(value):
-    """Convert a source rating to EVERYTHING.'s 0-10 scale."""
-
-    cleaned = clean_csv_value(value)
-
-    if not cleaned:
-        return None
-
-    try:
-        original_score = float(cleaned)
-    except ValueError:
-        return None
-
-    if original_score < 0 or original_score > 5:
-        return None
-
-    return original_score * 2
+def normalize_csv_headers(fieldnames):
+    """Normalize CSV headers while preserving their original names."""
+    return {
+        " ".join(
+            header.replace("\ufeff", "").strip().lower().split()
+        ): header
+        for header in fieldnames
+        if header
+    }
 
 
-def parse_import_csv(file_contents: bytes, platform: str):
-    """Parse supported platform CSV exports into normalized ratings."""
-
+def read_import_csv(file_contents):
+    """Decode a CSV and return its reader and normalized headers."""
     try:
         decoded = file_contents.decode("utf-8-sig")
     except UnicodeDecodeError:
@@ -1450,7 +1440,7 @@ def parse_import_csv(file_contents: bytes, platform: str):
             detail="The CSV file must use UTF-8 encoding."
         )
 
-    reader = csv.DictReader(io.StringIO(decoded))
+    reader = csv.DictReader(io.StringIO(decoded, newline=""))
 
     if not reader.fieldnames:
         raise HTTPException(
@@ -1458,68 +1448,70 @@ def parse_import_csv(file_contents: bytes, platform: str):
             detail="The CSV file does not contain column headers."
         )
 
-    headers = {
-        header.strip().lower(): header
-        for header in reader.fieldnames
-        if header
-    }
+    return reader, normalize_csv_headers(reader.fieldnames)
+
+
+def parse_import_rating(value):
+    """Convert a source rating from 0-5 to EVERYTHING.'s 0-10 scale."""
+    cleaned = clean_csv_value(value)
+
+    if not cleaned:
+        return None, "No rating was supplied."
+
+    try:
+        original_score = float(cleaned)
+    except ValueError:
+        return None, "Rating is not a valid number."
+
+    if original_score == 0:
+        return None, "Unrated entries are not imported."
+
+    if not 0 < original_score <= 5:
+        return None, "Rating must be greater than 0 and no greater than 5."
+
+    return original_score * 2, None
+
+
+def parse_goodreads_csv(file_contents, filename):
+    """Parse a Goodreads library export."""
+    reader, headers = read_import_csv(file_contents)
+
+    required = ["title", "my rating"]
+
+    if not all(column in headers for column in required):
+        raise HTTPException(
+            status_code=400,
+            detail=(
+                f"{filename} is not a supported Goodreads export. "
+                "Expected Title and My Rating columns."
+            )
+        )
+
+    title_column = headers["title"]
+    score_column = headers["my rating"]
+    review_column = headers.get("my review")
 
     parsed_rows = []
     skipped_rows = []
 
-    if platform == "letterboxd":
-        required = ["name", "rating"]
-
-        if not all(column in headers for column in required):
-            raise HTTPException(
-                status_code=400,
-                detail="This does not look like a supported Letterboxd ratings CSV."
-            )
-
-        title_column = headers["name"]
-        score_column = headers["rating"]
-        review_column = None
-        category = "Movie"
-
-    elif platform == "goodreads":
-        required = ["title", "my rating"]
-
-        if not all(column in headers for column in required):
-            raise HTTPException(
-                status_code=400,
-                detail="This does not look like a supported Goodreads export."
-            )
-
-        title_column = headers["title"]
-        score_column = headers["my rating"]
-        review_column = headers.get("my review")
-        category = "Book"
-
-    else:
-        raise HTTPException(
-            status_code=400,
-            detail="Unsupported import platform."
-        )
-
     for row_number, row in enumerate(reader, start=2):
-
         title = clean_csv_value(row.get(title_column))
-        original_rating = clean_csv_value(row.get(score_column))
 
-        # Skip entries without a title or numerical rating.
-        if not title or not original_rating:
+        if not title:
             skipped_rows.append({
+                "source_file": filename,
                 "row_number": row_number,
-                "reason": "Missing title or rating."
+                "reason": "Missing title."
             })
             continue
 
-        score = parse_import_rating(original_rating)
+        score, rating_error = parse_import_rating(row.get(score_column))
 
-        if score is None:
+        if rating_error:
             skipped_rows.append({
+                "source_file": filename,
                 "row_number": row_number,
-                "reason": "Rating must be a valid number between 0 and 5."
+                "reason": rating_error
             })
             continue
 
@@ -1530,28 +1522,210 @@ def parse_import_csv(file_contents: bytes, platform: str):
 
         parsed_rows.append({
             "item": title,
-            "category": category,
+            "category": "Book",
             "score": score,
             "review": review or None,
-            "row_number": row_number
+            "row_number": row_number,
+            "source_file": filename
         })
 
-        if len(parsed_rows) > 2000:
+    return parsed_rows, skipped_rows
+
+
+def parse_letterboxd_files(files):
+    """
+    Parse and combine Letterboxd ratings and reviews CSV files.
+
+    Reviews take priority when the same film appears in both files.
+    Films are matched by Letterboxd URI, with title/year as a fallback.
+    """
+    candidates = []
+    skipped_rows = []
+
+    for filename, file_contents in files:
+        reader, headers = read_import_csv(file_contents)
+
+        required = ["name", "rating"]
+
+        if not all(column in headers for column in required):
             raise HTTPException(
                 status_code=400,
-                detail="Please limit each import to 2,000 rated items."
+                detail=(
+                    f"{filename} is not a supported Letterboxd CSV. "
+                    "Expected Name and Rating columns."
+                )
             )
 
+        title_column = headers["name"]
+        score_column = headers["rating"]
+        uri_column = headers.get("letterboxd uri")
+        year_column = headers.get("year")
+        review_column = headers.get("review")
+
+        for row_number, row in enumerate(reader, start=2):
+            title = clean_csv_value(row.get(title_column))
+
+            if not title:
+                skipped_rows.append({
+                    "source_file": filename,
+                    "row_number": row_number,
+                    "reason": "Missing title."
+                })
+                continue
+
+            score, rating_error = parse_import_rating(row.get(score_column))
+
+            if rating_error:
+                skipped_rows.append({
+                    "source_file": filename,
+                    "row_number": row_number,
+                    "reason": rating_error
+                })
+                continue
+
+            review = (
+                clean_csv_value(row.get(review_column))
+                if review_column else ""
+            )
+
+            uri = (
+                clean_csv_value(row.get(uri_column)).lower()
+                if uri_column else ""
+            )
+
+            year = (
+                clean_csv_value(row.get(year_column))
+                if year_column else ""
+            )
+
+            normalized_title = " ".join(title.casefold().split())
+
+            candidates.append({
+                "item": title,
+                "category": "Movie",
+                "score": score,
+                "review": review or None,
+                "row_number": row_number,
+                "source_file": filename,
+                "_uri": uri,
+                "_title_key": (
+                    normalized_title,
+                    year
+                ) if year else (normalized_title, ""),
+                "_has_review_column": review_column is not None
+            })
+
+    # Process review-bearing rows first so their text is preserved.
+    candidates.sort(
+        key=lambda row: (
+            not bool(row["review"]),
+            not row["_has_review_column"]
+        )
+    )
+
+    merged = {}
+    aliases = {}
+
+    for row in candidates:
+        uri = row["_uri"]
+        title_key = row["_title_key"]
+
+        possible_keys = []
+
+        if uri:
+            possible_keys.append(("uri", uri))
+
+        possible_keys.append(("title", *title_key))
+
+        existing_key = next(
+            (
+                aliases[key]
+                for key in possible_keys
+                if key in aliases
+            ),
+            None
+        )
+
+        if existing_key is None:
+            canonical_key = (
+                ("uri", uri)
+                if uri
+                else ("title", *title_key)
+            )
+
+            merged[canonical_key] = row
+
+            if uri:
+                aliases[("uri", uri)] = canonical_key
+
+            aliases[("title", *title_key)] = canonical_key
+
+        else:
+            existing = merged[existing_key]
+
+            # Prefer the review-bearing version of a matching film.
+            if row["review"]:
+                existing["review"] = row["review"]
+
+            if row["_has_review_column"]:
+                existing["score"] = row["score"]
+
+            source_files = existing.setdefault(
+                "_source_files",
+                [existing["source_file"]]
+            )
+
+            if row["source_file"] not in source_files:
+                source_files.append(row["source_file"])
+
+            if uri:
+                aliases[("uri", uri)] = existing_key
+
+    parsed_rows = []
+
+    for row in merged.values():
+        row["source_file"] = ", ".join(
+            row.get("_source_files", [row["source_file"]])
+        )
+
+        row.pop("_uri", None)
+        row.pop("_title_key", None)
+        row.pop("_has_review_column", None)
+        row.pop("_source_files", None)
+
+        parsed_rows.append(row)
+
     return parsed_rows, skipped_rows
+
+
+def parse_import_files(files, platform):
+    """Parse one or more uploaded files for a supported platform."""
+
+    if platform == "letterboxd":
+        return parse_letterboxd_files(files)
+
+    if platform == "goodreads":
+        if len(files) != 1:
+            raise HTTPException(
+                status_code=400,
+                detail="Please select exactly one Goodreads CSV file."
+            )
+
+        return parse_goodreads_csv(files[0][1], files[0][0])
+
+    raise HTTPException(
+        status_code=400,
+        detail="Unsupported import platform."
+    )
 
 
 @app.post("/imports/preview")
 def preview_import(
     platform: str = Query(...),
-    file: UploadFile = File(...),
+    files: list[UploadFile] = File(...),
     current_user: dict = Depends(get_current_user)
 ):
-    """Preview a CSV import without changing the database."""
+    """Preview one or more CSV files without changing the database."""
 
     platform = platform.strip().lower()
 
@@ -1561,24 +1735,58 @@ def preview_import(
             detail="Unsupported import platform."
         )
 
-    if not file.filename.lower().endswith(".csv"):
+    if not files:
         raise HTTPException(
             status_code=400,
-            detail="Please upload a CSV file."
+            detail="Please select at least one CSV file."
         )
 
-    file_contents = file.file.read()
-
-    if len(file_contents) > 10 * 1024 * 1024:
+    if len(files) > 5:
         raise HTTPException(
             status_code=400,
-            detail="The CSV file cannot exceed 10 MB."
+            detail="Please select no more than 5 CSV files."
         )
 
-    parsed_rows, skipped_rows = parse_import_csv(
-        file_contents,
+    uploaded_files = []
+    total_size = 0
+
+    for file in files:
+        filename = file.filename or ""
+
+        if not filename.lower().endswith(".csv"):
+            raise HTTPException(
+                status_code=400,
+                detail=f"{filename or 'A selected file'} is not a CSV file."
+            )
+
+        file_contents = file.file.read()
+
+        if len(file_contents) > 10 * 1024 * 1024:
+            raise HTTPException(
+                status_code=400,
+                detail=f"{filename} exceeds the 10 MB file limit."
+            )
+
+        total_size += len(file_contents)
+
+        if total_size > 25 * 1024 * 1024:
+            raise HTTPException(
+                status_code=400,
+                detail="The combined upload cannot exceed 25 MB."
+            )
+
+        uploaded_files.append((filename, file_contents))
+
+    parsed_rows, skipped_rows = parse_import_files(
+        uploaded_files,
         platform
     )
+
+    if len(parsed_rows) > 10000:
+        raise HTTPException(
+            status_code=400,
+            detail="Please limit each import to 10,000 rated items."
+        )
 
     seen_in_file = set()
     preview_rows = []
@@ -1586,13 +1794,14 @@ def preview_import(
     with engine.connect() as connection:
 
         for row in parsed_rows:
+            normalized_title = " ".join(
+                row["item"].strip().casefold().split()
+            )
 
-            normalized_title = row["item"].strip().lower()
-            key = (row["category"].lower(), normalized_title)
+            key = (row["category"].casefold(), normalized_title)
 
             if key in seen_in_file:
                 status = "duplicate_in_file"
-
             else:
                 seen_in_file.add(key)
 
@@ -1645,7 +1854,6 @@ def preview_import(
         "rows": preview_rows,
         "skipped_rows": skipped_rows
     }
-
 
 @app.post("/imports/commit")
 def commit_import(
